@@ -1,0 +1,218 @@
+name: Build APK desde ZIP
+
+# Sube un .zip con tu proyecto Android (nuevo o una versión nueva) y listo:
+# el workflow lo extrae, lo analiza, lo compila y publica el APK.
+on:
+  push:
+    branches: [main, master]
+    paths: ['**.zip']
+  workflow_dispatch:
+    inputs:
+      zip:
+        description: 'Ruta del ZIP a compilar (vacío = todos los ZIP del repo)'
+        required: false
+
+permissions:
+  contents: write   # publicar el APK en Releases
+
+concurrency:
+  group: build-zip-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # 1) Detecta qué ZIP se subieron o cambiaron en este push
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      zips: ${{ steps.find.outputs.zips }}
+      any: ${{ steps.find.outputs.any }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: find
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_ZIP: ${{ github.event.inputs.zip }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            if [ -n "${INPUT_ZIP:-}" ]; then list="$INPUT_ZIP"; else list="$(git ls-files '*.zip')"; fi
+          elif [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] \
+               || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            list="$(git ls-files '*.zip')"      # primer push o rama nueva: todos
+          else
+            list="$(git diff --name-only --diff-filter=AM "$BEFORE" "$SHA" -- '*.zip')"
+          fi
+          json="$(printf '%s\n' "$list" | python3 -c 'import sys, json; print(json.dumps([l for l in sys.stdin.read().split("\n") if l]))')"
+          echo "ZIP a compilar: $json"
+          echo "zips=$json" >> "$GITHUB_OUTPUT"
+          if [ "$json" = "[]" ]; then echo "any=false" >> "$GITHUB_OUTPUT"; else echo "any=true" >> "$GITHUB_OUTPUT"; fi
+
+  # 2) Un trabajo por ZIP: extraer, analizar, compilar, publicar
+  build:
+    needs: detect
+    if: needs.detect.outputs.any == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        zip: ${{ fromJson(needs.detect.outputs.zips) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extraer y analizar el proyecto
+        id: proj
+        env:
+          ZIP_PATH: ${{ matrix.zip }}
+        run: |
+          set -euo pipefail
+          name="$(basename "$ZIP_PATH" .zip)"
+          slug="$(printf '%s' "$name" | sed 's/[^A-Za-z0-9._-]/-/g')"
+          work="$RUNNER_TEMP/proj"
+          rm -rf "$work"; mkdir -p "$work"
+          unzip -q -o "$ZIP_PATH" -d "$work"
+          find "$work" -name '__MACOSX' -prune -exec rm -rf {} + 2>/dev/null || true
+
+          # Raíz del proyecto = carpeta con settings.gradle(.kts) más superficial
+          # (funciona con o sin carpeta contenedora dentro del ZIP)
+          settings="$(find "$work" -maxdepth 4 -type f \( -name settings.gradle -o -name settings.gradle.kts \) \
+            | awk '{ n=gsub("/","/"); print n "\t" $0 }' | sort -n | head -1 | cut -f2-)"
+          if [ -z "$settings" ]; then
+            echo "::error::En $ZIP_PATH no hay settings.gradle(.kts): no parece un proyecto Android/Gradle."
+            exit 1
+          fi
+          root="$(dirname "$settings")"
+
+          # Versión del Android Gradle Plugin
+          agp="$(grep -rhE 'com\.android\.(application|library)|com\.android\.tools\.build:gradle|^agp *=' "$root" \
+            --include='build.gradle' --include='build.gradle.kts' --include='settings.gradle' \
+            --include='settings.gradle.kts' --include='libs.versions.toml' 2>/dev/null \
+            | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1 || true)"
+
+          # Gradle: wrapper del proyecto si está completo; si no, versión según wrapper.properties o AGP
+          use_wrapper=false; gradle_version=""
+          props="$(find "$root" -maxdepth 3 -path '*/gradle/wrapper/gradle-wrapper.properties' | head -1 || true)"
+          if [ -f "$root/gradlew" ] && [ -f "$root/gradle/wrapper/gradle-wrapper.jar" ]; then
+            use_wrapper=true
+          elif [ -n "$props" ]; then
+            gradle_version="$(grep -oE 'gradle-[0-9]+(\.[0-9]+)*(-rc-[0-9]+)?-(bin|all)' "$props" | head -1 \
+              | sed -E 's/^gradle-//; s/-(bin|all)$//' || true)"
+          fi
+          if [ "$use_wrapper" = false ] && [ -z "$gradle_version" ]; then
+            mm="$(printf '%s' "$agp" | cut -d. -f1,2)"
+            case "$mm" in
+              7.*)               gradle_version=7.6.4 ;;
+              8.[0-7])           gradle_version=8.9 ;;
+              8.8)               gradle_version=8.10.2 ;;
+              8.9|8.10)          gradle_version=8.11.1 ;;
+              8.11|8.12|8.13)    gradle_version=8.13 ;;
+              9.*)               gradle_version=9.1.0 ;;
+              *)                 gradle_version=8.11.1 ;;
+            esac
+          fi
+
+          # compileSdk que pide el proyecto (para instalar esa plataforma)
+          sdks="$(grep -rhoE 'compileSdk(Version)?[^0-9]{0,30}[0-9]+' "$root" \
+            --include='build.gradle' --include='build.gradle.kts' 2>/dev/null \
+            | grep -oE '[0-9]+$' | sort -un | tr '\n' ' ' || true)"
+
+          {
+            echo "slug=$slug"
+            echo "name=$name"
+            echo "root=$root"
+            echo "agp=$agp"
+            echo "use_wrapper=$use_wrapper"
+            echo "gradle_version=$gradle_version"
+            echo "sdks=$sdks"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## $name"
+            echo "- ZIP: \`$ZIP_PATH\`"
+            echo "- AGP: \`${agp:-?}\` · Gradle: \`${gradle_version:-wrapper del proyecto}\` · compileSdk: \`${sdks:-?}\`"
+            echo '```'
+            (cd "$root" && find . -maxdepth 3 -not -path './.git*' | sort | head -60)
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Preparar Android SDK
+        env:
+          SDKS: ${{ steps.proj.outputs.sdks }}
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          pkgs=("build-tools;34.0.0")
+          for n in $SDKS; do pkgs+=("platforms;android-$n"); done
+          "$SDKM" "${pkgs[@]}" > /dev/null
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ steps.proj.outputs.gradle_version }}
+
+      # Firma estable: misma keystore en todos los builds, así cada APK
+      # nuevo se instala encima del anterior sin desinstalar.
+      - name: Firma estable (keystore del repo)
+        run: |
+          if [ -f .ci/debug.keystore ]; then
+            mkdir -p ~/.android
+            cp .ci/debug.keystore ~/.android/debug.keystore
+          else
+            echo "::warning::No hay .ci/debug.keystore; la firma cambiará en cada build."
+          fi
+
+      - name: Compilar APK
+        working-directory: ${{ steps.proj.outputs.root }}
+        env:
+          USE_WRAPPER: ${{ steps.proj.outputs.use_wrapper }}
+        run: |
+          if [ "$USE_WRAPPER" = "true" ]; then
+            chmod +x gradlew
+            ./gradlew assembleDebug --stacktrace --no-daemon
+          else
+            gradle assembleDebug --stacktrace --no-daemon
+          fi
+
+      - name: Reunir APK
+        env:
+          ROOT: ${{ steps.proj.outputs.root }}
+          SLUG: ${{ steps.proj.outputs.slug }}
+        run: |
+          out="$GITHUB_WORKSPACE/_out"; rm -rf "$out"; mkdir -p "$out"
+          mapfile -t apks < <(find "$ROOT" -path '*/build/outputs/apk/*' -name '*.apk' \
+            -not -path '*androidTest*' -not -name '*unaligned*')
+          if [ "${#apks[@]}" -eq 0 ]; then
+            echo "::error::La compilación terminó pero no se generó ningún APK."
+            exit 1
+          fi
+          if [ "${#apks[@]}" -eq 1 ]; then
+            cp "${apks[0]}" "$out/$SLUG.apk"
+          else
+            for a in "${apks[@]}"; do cp "$a" "$out/$SLUG-$(basename "$a")"; done
+          fi
+          ls -la "$out"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ steps.proj.outputs.slug }}
+          path: _out/*.apk
+          if-no-files-found: error
+
+      - name: Publicar en Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.proj.outputs.slug }}-${{ github.run_number }}
+          name: ${{ steps.proj.outputs.name }} · build ${{ github.run_number }}
+          body: "ZIP: ${{ matrix.zip }} · commit ${{ github.sha }}"
+          target_commitish: ${{ github.sha }}
+          make_latest: true
+          files: _out/*.apk
